@@ -43,3 +43,11 @@ A web browser cannot silently enumerate/write a Windows network share. Automatic
 ## Test fixture
 
 Regression testing should use synthetic fixtures or approved internal test files; do not commit real customer invoices, statements, or generated reports to this repository.
+
+
+## Reconciliation refinements (December 2026)
+
+- The generated workbook includes a **Summary** tab with invoice coverage, financial controls, source file context and yellow/red highlighting legend.
+- **Weighted avg K (2dp)** in the one-row-per-invoice output is a display-only blended unit price. Actual source-line prices and the variance from rounding are in **Line Audit**; do not multiply the blended K to reconstruct the invoice net amount.
+- **Statement Only** rows are dated and classified as before/within/after selected weekly transaction-date coverage. Only within-coverage or undated rows are flagged for review. File coverage should still be checked for missing weeks.
+- Source IMS invoice net and line-level VAT remain the reconciliation basis. Financial values are not silently adjusted to force a statement match.
