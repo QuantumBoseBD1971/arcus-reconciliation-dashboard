@@ -61,13 +61,14 @@ function readTier(fileName,rows){
 }
 function readStatement(fileName,rows){
  if(!rows.slice(0,15).some(r=>normText(r.D).toLowerCase()==='transaction'&&normText(r.E).toLowerCase()==='number'))throw Error(`${fileName}: statement headings not found (Transaction D / Number E).`);
- const statement=new Map(),duplicates=[];
- for(const r of rows){if(normText(r.D).toLowerCase()!=='invoice')continue;const id=normText(r.E).toUpperCase();if(!id)continue;if(statement.has(id))duplicates.push(id);statement.set(id,cents(r.J));}
+ const statement=new Map(),statementDates=new Map(),duplicates=[];
+ for(const r of rows){if(normText(r.D).toLowerCase()!=='invoice')continue;const id=normText(r.E).toUpperCase();if(!id)continue;if(statement.has(id))duplicates.push(id);statement.set(id,cents(r.J));statementDates.set(id,formatDate(r.F));}
  if(!statement.size)throw Error(`${fileName}: no invoices found in statement`);
- return {statement,duplicates};
+ return {statement,statementDates,duplicates};
 }
-function reconcile(lines,statement,tolerance){
+function reconcile(lines,statement,tolerance,statementDates=new Map()){
  const grouped=new Map();for(const line of lines){if(!grouped.has(line.invoice))grouped.set(line.invoice,[]);grouped.get(line.invoice).push(line);}
+ const dates=lines.map(l=>l.date).filter(d=>/^\d{4}-\d{2}-\d{2}$/.test(d)).sort();const coverageStart=dates[0]||null,coverageEnd=dates.at(-1)||null;
  const docs=[];
  for(const [invoice,ls] of [...grouped].sort((a,b)=>a[0].localeCompare(b[0]))){
   const first=ls[0],sum=k=>ls.reduce((a,v)=>a+v[k],0),net=sum('net'),vat=sum('vat'),gross=net+vat,qty=sum('qty'),roundedNet=sum('roundedNet'),variance=roundedNet-net;
@@ -76,14 +77,19 @@ function reconcile(lines,statement,tolerance){
   const single=key=>{const vals=[...new Set(ls.map(r=>r[key]).filter(Boolean))];return vals.length===1?vals[0]:vals.length?'MULTIPLE '+(key==='wo'?'WO':'ITEMS'):'';};
   docs.push({invoice,date:first.date,wo:single('wo'),account:first.account,lineCount:ls.length,quantity:qty,unitPrice:qty?roundHalfAway(roundedNet/qty):0,product:single('product'),net,vat,gross,statement:statementValue??null,difference:diff,roundedPriceNet:roundedNet,roundingVariance:variance,sourceFiles:[...new Set(ls.map(x=>x.source))].join(', '),status,highlighted:variance!==0||status!=='MATCH'});
  }
- const statementOnly=[...statement].filter(([k])=>!grouped.has(k)).sort((a,b)=>a[0].localeCompare(b[0])).map(([invoice,statement])=>({invoice,statement,status:'STATEMENT ONLY — CHECK PERIOD COVERAGE'}));
- return {docs,statementOnly};
+ const statementOnly=[...statement].filter(([k])=>!grouped.has(k)).sort((a,b)=>a[0].localeCompare(b[0])).map(([invoice,statement])=>{
+  const date=statementDates.get(invoice)||'';
+  const valid=/^\d{4}-\d{2}-\d{2}$/.test(date);
+  const status=!valid||!coverageStart?'DATE UNAVAILABLE — REVIEW':date<coverageStart?'BEFORE SELECTED COVERAGE — INFO':date>coverageEnd?'AFTER SELECTED COVERAGE — INFO':'WITHIN SELECTED COVERAGE — REVIEW';
+  return {invoice,date,statement,status};
+ });
+ return {docs,statementOnly,coverageStart,coverageEnd};
 }
 const columns={
- invoices:[['Invoice','invoice'],['Date','date'],['WO','wo'],['Lines','lineCount'],['Qty','quantity'],['Net','net'],['VAT','vat'],['Gross','gross'],['Statement','statement'],['Difference','difference'],['Status','status'],['Rounding impact','roundingVariance']],
+ invoices:[['Invoice','invoice'],['Date','date'],['WO','wo'],['Lines','lineCount'],['Qty','quantity'],['Avg K (2dp)','unitPrice'],['Net','net'],['VAT','vat'],['Gross','gross'],['Statement','statement'],['Difference','difference'],['Status','status'],['Rounding impact','roundingVariance']],
  exceptions:[['Invoice','invoice'],['Gross','gross'],['Statement','statement'],['Difference','difference'],['Price rounding variance','roundingVariance'],['Status','status'],['Weekly file','sourceFiles']],
  audit:[['Invoice','invoice'],['WO','wo'],['Product','product'],['Qty','qty'],['Rounded unit price K','price'],['IMS net','net'],['Net from rounded K','roundedNet'],['Difference','variance'],['VAT','vat'],['Gross','gross'],['Weekly file','source'],['Source row','sourceRow']],
- statementOnly:[['Invoice','invoice'],['Statement gross','statement'],['Coverage','status']],
+ statementOnly:[['Invoice','invoice'],['Statement date','date'],['Statement gross','statement'],['Coverage','status']],
  sources:[['File','name'],['Source lines','lineCount'],['Notes','notes']]
 };
 const currencyKeys=new Set(['net','vat','gross','statement','difference','roundedNet','variance','roundedPriceNet','roundingVariance','price','unitPrice']);
@@ -122,7 +128,8 @@ function render(){if(!state)return;
  $('gross').textContent=gbp(docs.reduce((a,d)=>a+d.gross,0));$('stmtGross').textContent=gbp(docs.reduce((a,d)=>a+(d.statement??0),0));$('roundedDiff').textContent=gbp(docs.reduce((a,d)=>a+d.roundingVariance,0));
  $('invoiceCount').textContent=docs.length;$('exceptionCount').textContent=docs.length-matches;$('auditCount').textContent=lines.length;$('stmtCount').textContent=statementOnly.length;
  $('notice').className='notice'+(errors||pennies||duplicates.length?' alert':'');
- $('notice').innerHTML=`<strong>${matches} of ${docs.length} invoice documents matched exactly.</strong> ${errors?'Review '+errors+' missing/mismatched invoice(s). ':''}${pennies?'There are '+pennies+' penny difference(s). ':''}${duplicates.length?'Warning: '+duplicates.length+' duplicate statement ID(s). ':''}Statement-only documents (${statementOnly.length}) may be outside your selected report dates.`;
+ const actionable=statementOnly.filter(x=>x.status.includes('REVIEW')).length;
+ $('notice').innerHTML=`<strong>${matches} of ${docs.length} invoice documents matched exactly.</strong> ${errors?'Review '+errors+' missing/mismatched invoice(s). ':''}${pennies?'There are '+pennies+' penny difference(s). ':''}${duplicates.length?'Warning: '+duplicates.length+' duplicate statement ID(s). ':''}${actionable} statement-only invoice(s) need date-coverage review; ${statementOnly.length-actionable} outside selected coverage (informational). Source coverage ${esc(state.coverageStart||'unknown')} to ${esc(state.coverageEnd||'unknown')}.`;
  $('export').disabled=false;$('statusFilter').style.display=['invoices','exceptions'].includes(activeTab)?'':'none';renderTable();
 }
 const tierFiles=()=>Array.from($('tiers').files||[]);
@@ -137,8 +144,8 @@ $('run').addEventListener('click',async()=>{
    const rows=await readExcel(new File([bytes],f.name));const data=readTier(f.name,rows);lines.push(...data);sources.push({name:f.name,lineCount:data.length,notes:'Original weekly IMS file · read-only'});
   }
   if(!lines.length)throw Error('Selected tier reports contain no invoice lines');
-  const {statement,duplicates}=readStatement(stmt.name,await readExcel(stmt));
-  const result=reconcile(lines,statement,Number($('tolerance').value));
+  const {statement,statementDates,duplicates}=readStatement(stmt.name,await readExcel(stmt));
+  const result=reconcile(lines,statement,Number($('tolerance').value),statementDates);
   state={...result,lines,sources,statementName:stmt.name,duplicates};page=0;activeTab='invoices';$('search').value='';$('statusFilter').value='';document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.tab==='invoices'));
   render();setMsg(`${lines.length} lines across ${files.length} file(s) processed successfully.`, 'ok');
  }catch(e){state=null;$('export').disabled=true;setMsg('Processing failed: '+e.message,'error');$('notice').innerHTML='<strong>Input error.</strong> '+esc(e.message);$('notice').className='notice alert';}
@@ -155,10 +162,11 @@ $('detailClose').addEventListener('click',()=>{$('detail').hidden=true;});
 $('help').addEventListener('click',()=>$('helpDialog').showModal());$('helpClose').addEventListener('click',()=>$('helpDialog').close());
 // Write a standards-compliant, self-contained .xlsx (no server or external libraries at runtime).
 const exportColumns=[
- ['Consolidated',[['Invoice','invoice'],['Date','date'],['WO Number','wo'],['Account','account'],['Original Lines','lineCount'],['Total Quantity','quantity'],['Unit K (2dp, weighted)','unitPrice'],['Product','product'],['IMS Net','net'],['VAT','vat'],['Gross','gross'],['Statement Gross','statement'],['Difference','difference'],['Status','status'],['Net from Rounded K','roundedPriceNet'],['Price Rounding Variance','roundingVariance'],['Source Files','sourceFiles']]],
+ ['Summary',[['Metric','metric'],['Result','value'],['Explanation / action','notes']]],
+ ['Consolidated',[['Invoice','invoice'],['Date','date'],['WO Number','wo'],['Account','account'],['Original Lines','lineCount'],['Total Quantity','quantity'],['Weighted avg K (2dp)','unitPrice'],['Product','product'],['IMS Net','net'],['VAT','vat'],['Gross','gross'],['Statement Gross','statement'],['Difference','difference'],['Status','status'],['Net from Rounded K','roundedPriceNet'],['Price Rounding Variance','roundingVariance'],['Source Files','sourceFiles']]],
  ['Reconciliation',[['Invoice','invoice'],['IMS Net','net'],['IMS VAT','vat'],['IMS Gross','gross'],['Statement Gross','statement'],['Difference','difference'],['Status','status'],['Price Rounding Variance','roundingVariance'],['Source Files','sourceFiles']]],
  ['Line Audit',[['Invoice','invoice'],['Date','date'],['WO','wo'],['Product','product'],['Quantity','qty'],['Rounded Unit Price K','price'],['Original IMS Net','net'],['Net from Rounded K','roundedNet'],['Price Rounding Variance','variance'],['VAT','vat'],['Gross','gross'],['Weekly File','source'],['Original Row','sourceRow']]],
- ['Statement Only',[['Invoice','invoice'],['Statement Gross','statement'],['Coverage Status','status']]],
+ ['Statement Only',[['Invoice','invoice'],['Statement Date','date'],['Statement Gross','statement'],['Coverage Status','status']]],
  ['Source Files',[['File','name'],['Lines','lineCount'],['Notes','notes']]]
 ];
 function excelCell(v,ref,key,style){if(v==null)return'';if(currencyKeys.has(key)){const currencyStyle=style===2?5:style===3?6:4;return `<c r="${ref}" s="${currencyStyle}"><v>${(Number(v)/100).toFixed(2)}</v></c>`;}if(numbersKeys.has(key)||key==='unitPrice'){return `<c r="${ref}" s="${style||0}"><v>${Number(v)}</v></c>`;}const s=String(v);return `<c r="${ref}" s="${style||0}" t="inlineStr"><is><t xml:space="preserve">${esc(s)}</t></is></c>`;}
@@ -167,21 +175,48 @@ function sheetXML(cols,data,kind){const rows=[];
  data.forEach((rec,j)=>{const row=j+2;let fill=0;if(kind==='Consolidated'||kind==='Reconciliation'){fill=rec.status==='MISMATCH'||rec.status==='MISSING FROM STATEMENT'?3:rec.highlighted?2:0;}else if(kind==='Line Audit'&&rec.variance!==0)fill=2;
   rows.push(`<row r="${row}">${cols.map(([,key],i)=>excelCell(rec[key],colLetters(i)+row,key,fill)).join('')}</row>`);
  });
- const colWidths=cols.map(([label,key],i)=>`<col min="${i+1}" max="${i+1}" width="${key==='sourceFiles'||key==='source'||key==='name'?46:key==='status'?36:key==='description'?28:Math.min(30,Math.max(15,label.length+4))}" customWidth="1"/>`).join('');
+ const colWidths=cols.map(([label,key],i)=>`<col min="${i+1}" max="${i+1}" width="${key==='sourceFiles'||key==='source'||key==='name'?46:key==='status'?36:key==='notes'?88:key==='metric'?36:key==='value'?42:key==='description'?28:Math.min(30,Math.max(15,label.length+4))}" customWidth="1"/>`).join('');
  const span=colLetters(cols.length-1);return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${span}${data.length+1}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${colWidths}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:${span}${data.length+1}"/></worksheet>`;}
 async function buildExcel(){const zip=new JSZip();const set=(p,v)=>zip.file(p,v);
+ const docs=state.docs,statementOnly=state.statementOnly;
+ const matches=docs.filter(d=>d.status==='MATCH'),exceptions=docs.filter(d=>d.status!=='MATCH');
+ const sum=(xs,key)=>xs.reduce((v,x)=>v+(x[key]??0),0);
+ const actionableStatementOnly=statementOnly.filter(s=>s.status.includes('REVIEW'));
+ const summary=[
+  {metric:'Arcus — Monthly Reconciliation',value:$('month').value,notes:'Generated from selected weekly IMS files and monthly statement'},
+  {metric:'Weekly coverage start',value:state.coverageStart||'Unknown',notes:'Earliest transaction date in selected weekly files'},
+  {metric:'Weekly coverage end',value:state.coverageEnd||'Unknown',notes:'Latest transaction date in selected weekly files'},
+  {metric:'Weekly files',value:String(state.sources.length),notes:'See Source Files for original names'},
+  {metric:'Source invoice lines',value:String(state.lines.length),notes:'Line-level calculations retained in Line Audit'},
+  {metric:'Consolidated invoices',value:String(docs.length),notes:'Exactly one row per invoice document'},
+  {metric:'Exact statement matches',value:String(matches.length),notes:'Gross matches statement to the penny'},
+  {metric:'Invoice exceptions',value:String(exceptions.length),notes:'Includes missing, mismatched or penny-difference invoices'},
+  {metric:'IMS gross',value:gbp(sum(docs,'gross')),notes:'Original invoiced line net + rounded line VAT'},
+  {metric:'Exact-matched statement gross',value:gbp(sum(matches,'statement')),notes:'Statement totals for exact-matched invoice documents'},
+  {metric:'Outstanding exception gross',value:gbp(sum(exceptions,'gross')),notes:'Invoice gross requiring review; not an accounting adjustment'},
+  {metric:'Rounded K impact invoices',value:String(docs.filter(d=>d.roundingVariance!==0).length),notes:'Difference between rounded unit-price extension and original IMS net'},
+  {metric:'Rounded K net variance',value:gbp(sum(docs,'roundingVariance')),notes:'Audit only: original IMS net preserved for reconciliation'},
+  {metric:'Statement-only invoices',value:String(statementOnly.length),notes:'Statement documents not in uploaded weekly reports'},
+  {metric:'Statement-only requiring review',value:String(actionableStatementOnly.length),notes:'Within selected date coverage, or missing a reliable date'},
+  {metric:'Statement-only outside coverage',value:String(statementOnly.length-actionableStatementOnly.length),notes:'Historical/later dates — informational, not automatically missing'},
+  {metric:'Legend — YELLOW',value:'Unit-price rounding impact',notes:'Entire invoice row highlighted; see Line Audit for source-line values'},
+  {metric:'Legend — RED',value:'Reconciliation exception',notes:'Missing invoice or mismatch; review before sending to customer'},
+  {metric:'Weighted average unit K',value:'Display only',notes:'One invoice row may contain multiple products. K is a rounded weighted-average and must not be multiplied to recalculate invoice net.'},
+  {metric:'Reconciliation basis',value:'Original IMS net',notes:'VAT rounded per original IMS source line; no silent adjustment to force a statement match'},
+  {metric:'Statement file',value:state.statementName,notes:'Read-only monthly customer statement'}
+ ];
  const sources=[...state.sources,{name:state.statementName,lineCount:state.statementOnly.length,notes:'Customer statement; statement-only items require period review'},{name:'Reporting month',lineCount:0,notes:$('month').value+' (user-selected reporting label; no implicit date filtering)'}];
- const datasets=[state.docs,state.docs,state.lines,state.statementOnly,sources];
+ const datasets=[summary,state.docs,state.docs,state.lines,state.statementOnly,sources];
  const ct=['<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'];
  exportColumns.forEach(([name,cols],i)=>{ct.push(`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`);set(`xl/worksheets/sheet${i+1}.xml`,sheetXML(cols,datasets[i],name));});ct.push('</Types>');set('[Content_Types].xml',ct.join(''));
  set('_rels/.rels','<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
  const names=exportColumns.map(([n],i)=>`<sheet name="${esc(n)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('');
  set('xl/workbook.xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${names}</sheets></workbook>`);
- set('xl/_rels/workbook.xml.rels',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${exportColumns.map(([name],i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`);
+ set('xl/_rels/workbook.xml.rels',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${exportColumns.map(([name],i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}<Relationship Id="rId${exportColumns.length+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`);
  set('xl/styles.xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00;[Red](#,##0.00)"/></numFmts><fonts count="2"><font><sz val="10"/><color rgb="FF27384E"/><name val="Aptos"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Aptos"/></font></fonts><fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFCE8E6"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF183153"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="7"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0" xfId="0" applyFill="1"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="0" fillId="2" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="0" fillId="3" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`);
  // Currency values on highlighted rows use filled currency styles.
  const bytes=await zip.generateAsync({type:'blob',compression:'DEFLATE',compressionOptions:{level:6}});return bytes;
 }
-$('export').addEventListener('click',async()=>{if(!state)return;try{$('export').disabled=true;setMsg('Generating five-sheet Excel workbook…');const blob=await buildExcel();const u=URL.createObjectURL(blob);const a=document.createElement('a');const now=new Date(),stamp=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('')+'_'+[now.getHours(),now.getMinutes(),now.getSeconds()].map(x=>String(x).padStart(2,'0')).join('');a.href=u;a.download=`Consolidated_${stamp}.xlsx`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);setMsg('Report generated. Save the download to the CEF Consolidated shared folder.','ok');}catch(e){setMsg('Export failed: '+e.message,'error');}finally{$('export').disabled=false;}});
+$('export').addEventListener('click',async()=>{if(!state)return;try{$('export').disabled=true;setMsg('Generating six-sheet Excel workbook…');const blob=await buildExcel();const u=URL.createObjectURL(blob);const a=document.createElement('a');const now=new Date(),stamp=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('')+'_'+[now.getHours(),now.getMinutes(),now.getSeconds()].map(x=>String(x).padStart(2,'0')).join('');a.href=u;a.download=`Consolidated_${stamp}.xlsx`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),30000);setMsg('Report generated. Save the download to the CEF Consolidated shared folder.','ok');}catch(e){setMsg('Export failed: '+e.message,'error');}finally{$('export').disabled=false;}});
 // Automated test hook is intentionally non-UI and never sends file content outside browser.
 window.__arcusTest={readExcel,readTier,readStatement,reconcile,buildExcel,getState:()=>state};
