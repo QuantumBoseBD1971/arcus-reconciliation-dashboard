@@ -51,3 +51,9 @@ Regression testing should use synthetic fixtures or approved internal test files
 - **Weighted avg K (2dp)** in the one-row-per-invoice output is a display-only blended unit price. Actual source-line prices and the variance from rounding are in **Line Audit**; do not multiply the blended K to reconstruct the invoice net amount.
 - **Statement Only** rows are dated and classified as before/within/after selected weekly transaction-date coverage. Only within-coverage or undated rows are flagged for review. File coverage should still be checked for missing weeks.
 - Source IMS invoice net and line-level VAT remain the reconciliation basis. Financial values are not silently adjusted to force a statement match.
+
+## Arcus template field mapping (December 2026)
+
+The **Consolidated** export keeps the original Arcus template's A–R column positions. Contact name is shown in **D and F** and engineer ID in **Q**, both parsed from the combined text/numeric value in weekly Tier column **F**. Item code (**H**) comes from Tier **P**; item description (**I**) from Tier **Q**. Company comes from Tier **D**. **Card Number** is left blank because the IMS account number is not a card number; the IMS account is retained as a separate audit column.
+
+One row is produced for each invoice. If an invoice contains distinct contacts, engineers, products or descriptions, all distinct values appear separated by ` | `; individual line-to-product mappings remain available in **Line Audit**. VAT, gross, statement checks and highlighted exceptions are unchanged.
