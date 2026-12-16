@@ -48,6 +48,14 @@ async function readExcel(file){
   }return obj;
  }).filter(x=>Object.keys(x).length>0);
 }
+function contactParts(value){
+ const raw=normText(value).replace(/\s+/g,' ');
+ const match=raw.match(/^(.*?)(?:\s+|^)(\d+)$/);
+ return match?{name:match[1].trim(),id:match[2]}:{name:raw,id:''};
+}
+function distinctValue(rows,key){
+ return [...new Set(rows.map(x=>normText(x[key])).filter(Boolean))].join(' | ');
+}
 function normalId(branch,number){const b=normText(branch).toUpperCase().replaceAll('/','');let n=normText(number).replace(/\.0$/,'');if(/^\d+$/.test(n))n=n.padStart(6,'0');return b+'/'+n;}
 function readTier(fileName,rows){
  if(rows[0]?.E?.trim().toUpperCase()!=='ORDER NUMBER'||rows[0]?.R?.trim().toUpperCase()!=='LINE TOTAL')throw Error(`${fileName}: not an original IMS tier report. Expected E1 = ORDER NUMBER and R1 = LINE TOTAL.`);
@@ -56,7 +64,7 @@ function readTier(fileName,rows){
   const qty=parseNum(r.N), net=cents(r.R), price=qty?roundHalfAway(net/qty):0;
   const rounded=qty?roundHalfAway((price/100)*qty*100):net;
   const vat=roundHalfAway(net*0.2);
-  lines.push({invoice:normalId(r.B,r.C),date:formatDate(r.A),wo:normText(r.E),branch:normText(r.B),engineer:normText(r.F),product:normText(r.P),description:normText(r.Q),qty,price,net,vat,gross:net+vat,roundedNet:rounded,variance:rounded-net,source:fileName,sourceRow:i+1,account:(fileName.match(/(?:^|\D)(\d{8})(?:\D|$)/)||[])[1]||'Unspecified'});
+  lines.push({invoice:normalId(r.B,r.C),date:formatDate(r.A),wo:normText(r.E),branch:normText(r.B),engineer:normText(r.F),contact:contactParts(r.F).name,engineerId:contactParts(r.F).id,product:normText(r.P),description:normText(r.Q),chargeable:normText(r.H),qty,price,net,vat,gross:net+vat,roundedNet:rounded,variance:rounded-net,source:fileName,sourceRow:i+1,account:(fileName.match(/(?:^|\D)(\d{8})(?:\D|$)/)||[])[1]||'Unspecified'});
  }return lines;
 }
 function readStatement(fileName,rows){
@@ -75,7 +83,7 @@ function reconcile(lines,statement,tolerance,statementDates=new Map()){
   const statementValue=statement.get(invoice),diff=statementValue==null?null:gross-statementValue;
   const status=statementValue==null?'MISSING FROM STATEMENT':diff===0?'MATCH':Math.abs(diff)<=tolerance?'PENNY DIFFERENCE':'MISMATCH';
   const single=key=>{const vals=[...new Set(ls.map(r=>r[key]).filter(Boolean))];return vals.length===1?vals[0]:vals.length?'MULTIPLE '+(key==='wo'?'WO':'ITEMS'):'';};
-  docs.push({invoice,date:first.date,wo:single('wo'),account:first.account,lineCount:ls.length,quantity:qty,unitPrice:qty?roundHalfAway(roundedNet/qty):0,product:single('product'),net,vat,gross,statement:statementValue??null,difference:diff,roundedPriceNet:roundedNet,roundingVariance:variance,sourceFiles:[...new Set(ls.map(x=>x.source))].join(', '),status,highlighted:variance!==0||status!=='MATCH'});
+  docs.push({invoice,date:first.date,wo:single('wo'),account:first.account,branch:first.branch,contact:distinctValue(ls,'contact'),engineerId:distinctValue(ls,'engineerId'),product:distinctValue(ls,'product'),description:distinctValue(ls,'description'),chargeable:distinctValue(ls,'chargeable'),lineCount:ls.length,quantity:qty,unitPrice:qty?roundHalfAway(roundedNet/qty):0,net,vat,gross,statement:statementValue??null,difference:diff,roundedPriceNet:roundedNet,roundingVariance:variance,sourceFiles:[...new Set(ls.map(x=>x.source))].join(', '),status,highlighted:variance!==0||status!=='MATCH'});
  }
  const statementOnly=[...statement].filter(([k])=>!grouped.has(k)).sort((a,b)=>a[0].localeCompare(b[0])).map(([invoice,statement])=>{
   const date=statementDates.get(invoice)||'';
@@ -86,9 +94,9 @@ function reconcile(lines,statement,tolerance,statementDates=new Map()){
  return {docs,statementOnly,coverageStart,coverageEnd};
 }
 const columns={
- invoices:[['Invoice','invoice'],['Date','date'],['WO','wo'],['Lines','lineCount'],['Qty','quantity'],['Avg K (2dp)','unitPrice'],['Net','net'],['VAT','vat'],['Gross','gross'],['Statement','statement'],['Difference','difference'],['Status','status'],['Rounding impact','roundingVariance']],
+ invoices:[['Invoice','invoice'],['Date','date'],['WO','wo'],['Lines','lineCount'],['Qty','quantity'],['Avg K (2dp)','unitPrice'],['Contact','contact'],['Engineer ID','engineerId'],['Net','net'],['VAT','vat'],['Gross','gross'],['Statement','statement'],['Difference','difference'],['Status','status'],['Rounding impact','roundingVariance']],
  exceptions:[['Invoice','invoice'],['Gross','gross'],['Statement','statement'],['Difference','difference'],['Price rounding variance','roundingVariance'],['Status','status'],['Weekly file','sourceFiles']],
- audit:[['Invoice','invoice'],['WO','wo'],['Product','product'],['Qty','qty'],['Rounded unit price K','price'],['IMS net','net'],['Net from rounded K','roundedNet'],['Difference','variance'],['VAT','vat'],['Gross','gross'],['Weekly file','source'],['Source row','sourceRow']],
+ audit:[['Invoice','invoice'],['WO','wo'],['Product','product'],['Contact','contact'],['Engineer ID','engineerId'],['Qty','qty'],['Rounded unit price K','price'],['IMS net','net'],['Net from rounded K','roundedNet'],['Difference','variance'],['VAT','vat'],['Gross','gross'],['Weekly file','source'],['Source row','sourceRow']],
  statementOnly:[['Invoice','invoice'],['Statement date','date'],['Statement gross','statement'],['Coverage','status']],
  sources:[['File','name'],['Source lines','lineCount'],['Notes','notes']]
 };
@@ -163,9 +171,9 @@ $('help').addEventListener('click',()=>$('helpDialog').showModal());$('helpClose
 // Write a standards-compliant, self-contained .xlsx (no server or external libraries at runtime).
 const exportColumns=[
  ['Summary',[['Metric','metric'],['Result','value'],['Explanation / action','notes']]],
- ['Consolidated',[['Invoice','invoice'],['Date','date'],['WO Number','wo'],['Account','account'],['Original Lines','lineCount'],['Total Quantity','quantity'],['Weighted avg K (2dp)','unitPrice'],['Product','product'],['IMS Net','net'],['VAT','vat'],['Gross','gross'],['Statement Gross','statement'],['Difference','difference'],['Status','status'],['Net from Rounded K','roundedPriceNet'],['Price Rounding Variance','roundingVariance'],['Source Files','sourceFiles']]],
+ ['Consolidated',[['Invoice Number','invoice'],['Invoice Date','date'],['WO No','wo'],['Contact who placed order','contact'],['Card Number','account'],['Contact who authorised order','contact'],['Company','company'],['Item Code','product'],['Item Description','description'],['Unit Quantity','quantity'],['Unit Price (weighted 2dp)','unitPrice'],['Line Total','net'],['Tax Amount','vat'],['Gross','gross'],['Original Invoice if credit','creditOriginal'],['Chargeable?','chargeable'],['Engineer ID No','engineerId'],['CEF Store Name','branch'],['Original Lines','lineCount'],['Statement Gross','statement'],['Difference','difference'],['Status','status'],['Net from Rounded K','roundedPriceNet'],['Price Rounding Variance','roundingVariance'],['Source Files','sourceFiles']]],
  ['Reconciliation',[['Invoice','invoice'],['IMS Net','net'],['IMS VAT','vat'],['IMS Gross','gross'],['Statement Gross','statement'],['Difference','difference'],['Status','status'],['Price Rounding Variance','roundingVariance'],['Source Files','sourceFiles']]],
- ['Line Audit',[['Invoice','invoice'],['Date','date'],['WO','wo'],['Product','product'],['Quantity','qty'],['Rounded Unit Price K','price'],['Original IMS Net','net'],['Net from Rounded K','roundedNet'],['Price Rounding Variance','variance'],['VAT','vat'],['Gross','gross'],['Weekly File','source'],['Original Row','sourceRow']]],
+ ['Line Audit',[['Invoice','invoice'],['Date','date'],['WO','wo'],['Contact (Tier F)','contact'],['Engineer ID (Tier F)','engineerId'],['Item Code (Tier P)','product'],['Item Description (Tier Q)','description'],['Quantity','qty'],['Rounded Unit Price K','price'],['Original IMS Net','net'],['Net from Rounded K','roundedNet'],['Price Rounding Variance','variance'],['VAT','vat'],['Gross','gross'],['Weekly File','source'],['Original Row','sourceRow']]],
  ['Statement Only',[['Invoice','invoice'],['Statement Date','date'],['Statement Gross','statement'],['Coverage Status','status']]],
  ['Source Files',[['File','name'],['Lines','lineCount'],['Notes','notes']]]
 ];
@@ -175,7 +183,7 @@ function sheetXML(cols,data,kind){const rows=[];
  data.forEach((rec,j)=>{const row=j+2;let fill=0;if(kind==='Consolidated'||kind==='Reconciliation'){fill=rec.status==='MISMATCH'||rec.status==='MISSING FROM STATEMENT'?3:rec.highlighted?2:0;}else if(kind==='Line Audit'&&rec.variance!==0)fill=2;
   rows.push(`<row r="${row}">${cols.map(([,key],i)=>excelCell(rec[key],colLetters(i)+row,key,fill)).join('')}</row>`);
  });
- const colWidths=cols.map(([label,key],i)=>`<col min="${i+1}" max="${i+1}" width="${key==='sourceFiles'||key==='source'||key==='name'?46:key==='status'?36:key==='notes'?88:key==='metric'?36:key==='value'?42:key==='description'?28:Math.min(30,Math.max(15,label.length+4))}" customWidth="1"/>`).join('');
+ const colWidths=cols.map(([label,key],i)=>`<col min="${i+1}" max="${i+1}" width="${key==='sourceFiles'||key==='source'||key==='name'?46:key==='status'?36:key==='notes'?88:key==='metric'?36:key==='value'?42:key==='contact'||key==='product'||key==='description'?48:Math.min(30,Math.max(15,label.length+4))}" customWidth="1"/>`).join('');
  const span=colLetters(cols.length-1);return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${span}${data.length+1}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${colWidths}</cols><sheetData>${rows.join('')}</sheetData><autoFilter ref="A1:${span}${data.length+1}"/></worksheet>`;}
 async function buildExcel(){const zip=new JSZip();const set=(p,v)=>zip.file(p,v);
  const docs=state.docs,statementOnly=state.statementOnly;
@@ -205,6 +213,7 @@ async function buildExcel(){const zip=new JSZip();const set=(p,v)=>zip.file(p,v)
   {metric:'Reconciliation basis',value:'Original IMS net',notes:'VAT rounded per original IMS source line; no silent adjustment to force a statement match'},
   {metric:'Statement file',value:state.statementName,notes:'Read-only monthly customer statement'}
  ];
+ summary.push({metric:'Additional Arcus template fields',value:'D, F, H, I, Q',notes:'D/F contact and Q engineer ID split from Tier F. H item code comes from Tier P; I description from Tier Q. Distinct values joined by | and detailed in Line Audit.'});
  const sources=[...state.sources,{name:state.statementName,lineCount:state.statementOnly.length,notes:'Customer statement; statement-only items require period review'},{name:'Reporting month',lineCount:0,notes:$('month').value+' (user-selected reporting label; no implicit date filtering)'}];
  const datasets=[summary,state.docs,state.docs,state.lines,state.statementOnly,sources];
  const ct=['<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'];
